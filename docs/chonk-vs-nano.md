@@ -60,6 +60,45 @@ cheaper batched windows. Three-card and multi-lane workloads have no equivalent 
    experts) with a Q8_0 MTP draft, which fits 2 cards with room for drafts/cache and matches
    their loader contract tests.
 
+## What to do next time (lessons for the next port)
+
+1. **Price the integration shape before writing kernels.** Spend the first day reading the shared
+   Engine's lanes/windows/graphs/cache/front APIs and building a thin model backend (the way
+   `nano_*` did: ~3k lines) before considering a parallel engine. A standalone engine is a
+   maintenance fork, not a PR; the maintainer will choose the shared-engine integration even if
+   your standalone kernel is a few percent faster. If a parallel engine is ever the only option,
+   agree on that with the maintainer before investing weeks in it.
+2. **Target the real landing requirements from day 1**: the maintainer's production card count
+   (3 cards), other supported counts (2/4/6/8), batched lanes, conversation cache, vision and the
+   front end. Our fused exchange was written for `nc == 2`; 3-card fell back to a host sum and
+   multi-lane/vision were never wired.
+3. **Do not reject speculation on a bad prototype.** Our MTP rejection used the prefill rows path
+   as the verifier (18–30 ms/window), ran the full 262k-vocab head per draft step (~0.95/1.31 ms)
+   and had no draft Q8_0/Q4_0 support, graphs or batched lanes. Upstream's shipped path reuses
+   window graphs/lanes, Q8_0 MTP with quantized draft experts, and lookup; it reaches 490–503
+   tok/s on a two-card code edit. Before declaring a draft source dead, measure with the cheapest
+   verifier and the cheapest draft head the engine can provide, and check draft acceptance by
+   position/workload.
+4. **Choose the quant the ecosystem ships.** Unsloth's UD-Q4_K_XL (dense Q8_0 + MXFP4 experts)
+   plus Q8_0 MTP was the tested combination; our native MXFP4 trunk locked us out of Q4_K_M
+   (Q6_K expert-down missing) and made draft experiments harder. Support the published contract
+   layouts (`data/nano-layout/*.txt`) and run the contract test against them.
+5. **Separate the exactness bar from the speed gate.** Bit-identical f32 sums were our primary
+   gate; on two cards fp32 costs ~30% of decode versus fp16 pairs, and upstream admits fp16
+   default against a llama.cpp CPU-vs-CUDA KL/top-1 bar while keeping `FNX_RING_F32=1` for exact
+   work. Keep a strict bit-identical recipe as a tool, but don't let it be the only accepted
+   output mode for optimized paths.
+6. **Reuse the serving surface.** We built our own protocol while the shared front end already
+   had the chat template, tool calls, thinking budgets, sampling defaults, conversation cache,
+   prefix pages and vision. Kernel time is only one row of the scoreboard — served tok/s and
+   feature coverage decide adoption.
+7. **Watch upstream while you port.** PR #48 integrated Nano into the shared engine the same day
+   and merged two minutes before PR #43 closed. Sync/inspect `origin/main` daily; if an upstream
+   integration lands, compare and pivot immediately instead of continuing a parallel loop.
+8. **Keep the negative results and measurements.** The playbook, roofline numbers, tile/ring/
+   attention/wy kernel findings and strict gates in this archive are still reusable evidence
+   for the shared engine (even though the standalone engine itself is retired).
+
 ## What survives
 
 All measurements, negative results, the agent playbook (`docs/port-playbook.md`), the strict
