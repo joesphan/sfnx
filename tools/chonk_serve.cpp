@@ -46,6 +46,8 @@
 #include "../src/chonk_forward.hpp"
 #include "../src/chonk_lookup.hpp"
 #include "../src/chonk_model.hpp"
+#include "../src/chonk_mtp.cuh"
+#include "../src/chonk_mtp_draft.cuh"
 #include "../src/chonk_plan.hpp"
 
 namespace {
@@ -299,6 +301,78 @@ size_t plan_reuse(fnx::chonk::Forward& fwd, Seq& s, const Request& r, int& slot)
     return n;
 }
 
+// ---- the MTP draft source -----------------------------------------------------------------------------------------
+// The shard's one layer as a second draft source next to the n-gram lookup: its own KV cache, primed from the trunk's
+// reads (a prompt position only needs K/V), and a chain per round. The chain's first step is a *gate*: it drafts the
+// pending token from (last fed token, trunk read at its position), and only if that comes out equal to the pending token
+// is the chain on the sequence -- then its next k tokens are candidates for the window's rows after it. The verify keeps
+// the speculation exact either way: a draft the trunk's greedy token disagrees with is dropped as any other is.
+struct MtpSrc {
+    std::unique_ptr<fnx::chonk::Mtp> m;
+    fnx::chonk::MtpCards mc;
+    int k = 6;                // chain steps a round (one gate step plus k - 1 drafts)
+    std::vector<float> h;     // the trunk's read at the last fed position
+    std::vector<float> one;
+    std::vector<float> prev_h;   // the trunk's read at the last primed position
+    std::vector<int> out;     // the chain's tokens
+    long chains = 0, offered = 0, stood = 0;
+    long pos_off[16] = {}, pos_ok[16] = {};
+};
+
+int mtp_head_cb(void* ctx, const float* h) { return ((fnx::chonk::Forward*) ctx)->head_argmax(h); }
+void mtp_embed_cb(void* ctx, int tok) { ((fnx::chonk::Mtp*) ctx)->embed(tok); }
+
+// The draft's KV for the rows a pass just ran, [pos0, pos0 + n): slot pos0 + t is written from the token fed there and
+// the trunk's read one position below it (mtp_prime's pairing), so it takes s.prev_h -- the read at pos0 - 1 -- for the
+// first row and the pass's own rows for the rest.
+void mtp_prime_rows(fnx::chonk::Forward& fwd, MtpSrc& s, const int* toks, int n, int pos0) {
+    if (n <= 0) return;
+    std::vector<float> x((size_t) n * fnx::chonk::MTP_N, 0.f);
+    if (!s.prev_h.empty()) std::memcpy(x.data(), s.prev_h.data(), fnx::chonk::MTP_N * sizeof(float));
+    for (int t = 1; t < n; ++t) {
+        fwd.hidden(t - 1, s.one);
+        std::memcpy(x.data() + (size_t) t * fnx::chonk::MTP_N, s.one.data(), fnx::chonk::MTP_N * sizeof(float));
+    }
+    for (int t = 0; t < n; t += fnx::chonk::MTP_PRIME) {
+        const int c = std::min(fnx::chonk::MTP_PRIME, n - t);
+        fnx::chonk::mtp_prime(s.mc, s.m->plan().trunk, toks + t, x.data() + (size_t) t * fnx::chonk::MTP_N, c, pos0 + t);
+    }
+    fwd.hidden(n - 1, s.prev_h);         // the read at pos0 + n - 1: the next prime's shift, and the next chain's input
+}
+
+// one token fed by the one-token path: its read is Forward::hidden(-1)'s
+void mtp_prime_one(fnx::chonk::Forward& fwd, MtpSrc& s, int tok, int pos) {
+    std::vector<float> x = s.prev_h.empty() ? std::vector<float>((size_t) fnx::chonk::MTP_N, 0.f) : s.prev_h;
+    fnx::chonk::mtp_prime(s.mc, s.m->plan().trunk, &tok, x.data(), 1, pos);
+    fwd.hidden(-1, s.prev_h);
+}
+
+// The chain's drafts for the window at fwd.cur_pos() + 1: llama.cpp's pairing (the pending token's embedding with the
+// read at the last fed position, both at the pending token's position), so out[0] is the candidate for the token *after*
+// the pending one -- the window's first row -- and out[i] the next. At most room - 1 of them.
+std::vector<int> mtp_drafts(fnx::chonk::Forward& fwd, MtpSrc& s, int pending, int room) {
+    std::vector<int> r;
+    if (s.h.empty() || room < 2 || fwd.cur_pos() < 0) return r;
+    const int want = std::min(s.k, room - 1);
+    s.out.assign((size_t) std::max(1, want), 0);
+    fnx::chonk::mtp_chain(s.mc, mtp_embed_cb, s.m.get(), mtp_head_cb, &fwd, pending, s.h.data(), fwd.cur_pos() + 1,
+                          want, s.out.data());
+    ++s.chains;
+    r.assign(s.out.begin(), s.out.begin() + want);
+    return r;
+}
+
+void mtp_line(const MtpSrc& s) {
+    if (s.chains == 0) return;
+    std::fprintf(stderr, "mtp: %ld chains, %.2f drafts/round, %.1f%% stood",
+                 s.chains, (double) s.offered / (double) std::max(1L, s.chains), s.offered,
+                 100.0 * (double) s.stood / (double) std::max(1L, s.offered));
+    std::fprintf(stderr, "; by position:");
+    for (int j = 1; j < 16; ++j)
+        if (s.pos_off[j] > 0) std::fprintf(stderr, " %d:%.0f%%", j, 100.0 * (double) s.pos_ok[j] / (double) s.pos_off[j]);
+    std::fprintf(stderr, "\n");
+}
+
 constexpr int kPromptChunk = 64;    // rows a prompt chunk: Forward::rows' widest batched set (kRowsMax)
 // CHONK_ATTN_MAXPOS (src/chonk_attn.cuh): the dense attention's last position. No chunk crosses it, so every chunk
 // takes one path -- the batched dense attention below it, the indexer's selected one above -- as one-token reads do.
@@ -309,7 +383,7 @@ constexpr int kAttnDenseMax = 2048;
 // that ends the read.  `slot` is -1 on the solo path.  False when a STOP ended it: prompt_tokens as far as the read
 // got.
 bool read_prompt(fnx::chonk::Forward& fwd, Seq& s, const Request& r, size_t from, int slot, Lines& in,
-                 double& prompt_ms, size_t& prompt_tokens, Halt& halt) {
+                 double& prompt_ms, size_t& prompt_tokens, Halt& halt, MtpSrc* mtp = nullptr) {
     const auto t0 = std::chrono::steady_clock::now();
     const size_t keep_at = r.keep > 0 && (size_t) r.keep < r.ids.size() ? (size_t) r.keep : SIZE_MAX;
     auto save_keep = [&] {
@@ -324,6 +398,11 @@ bool read_prompt(fnx::chonk::Forward& fwd, Seq& s, const Request& r, size_t from
         if (keep_at > i) n = std::min<size_t>(n, keep_at - i);
         if (i < (size_t) kAttnDenseMax) n = std::min<size_t>(n, (size_t) kAttnDenseMax - i);
         fwd.rows(r.ids.data() + i, (int) n);
+        if (mtp != nullptr) {
+            // the draft layer's own KV for these positions, and the read the first chain will start from
+            mtp_prime_rows(fwd, *mtp, r.ids.data() + i, (int) n, (int) i);
+            mtp->h = mtp->prev_h;
+        }
         s.ids.insert(s.ids.end(), r.ids.begin() + (long) i, r.ids.begin() + (long) (i + n));
         i += n;
         if ((i % CKPT_EVERY) == 0) ckpt_here(fwd, s, (int) i, false);
@@ -366,9 +445,11 @@ int window_room(int pos, int max_ctx, int produced, int max_new) {
 
 // The window from this request's history (every known token, the pending one last): its drafts, at most room - 1 of
 // them, then the verify and the longest accepted prefix
-Round spec_round(fnx::chonk::Forward& fwd, const std::vector<int>& hist, int lk, int room, SpecStats& st) {
+Round spec_round(fnx::chonk::Forward& fwd, const std::vector<int>& hist, int lk, int room, SpecStats& st,
+                 MtpSrc* mtp = nullptr) {
     Round r;
-    std::vector<int> drafts = fnx::chonk::lookup_drafts(hist, lk);
+    std::vector<int> drafts = mtp != nullptr ? mtp_drafts(fwd, *mtp, hist.back(), room)
+                                             : fnx::chonk::lookup_drafts(hist, lk);
     if ((int) drafts.size() > room - 1) drafts.resize((size_t) std::max(0, room - 1));
     r.rows.reserve(drafts.size() + 1);
     r.rows.push_back(hist.back());
@@ -381,6 +462,14 @@ Round spec_round(fnx::chonk::Forward& fwd, const std::vector<int>& hist, int lk,
     ++st.rounds;
     st.drafts += (long) drafts.size();
     st.stood += r.n - 1;
+    if (mtp != nullptr) {
+        mtp->offered += (long) r.rows.size() - 1;
+        mtp->stood += r.n - 1;
+        for (int j = 1; j < (int) r.rows.size() && j < 16; ++j) {
+            ++mtp->pos_off[j];
+            if (j < r.n) ++mtp->pos_ok[j];
+        }
+    }
     if (std::getenv("CHONK_SPEC_TRACE"))
         std::fprintf(stderr, "round pos=%d T=%zu n=%d o0=%d\n", (int) hist.size() - 1, r.rows.size(), r.n,
                      r.o.empty() ? -1 : r.o[0]);
@@ -403,9 +492,13 @@ void commit_round(fnx::chonk::Forward& fwd, Seq& seq, std::vector<int>& hist, co
 // The sequential path feeds a token before it emits the next one, so it ends with every reply token fed (the last one
 // included, unless it is EOS or the context is full), and that is what the next request's reuse compares seq.ids with.
 // A window leaves its last correction unfed (it is the next window's first row): feed it here, at the request's end.
-void feed_last(fnx::chonk::Forward& fwd, Seq& seq, int last, int& pos, int max_ctx) {
+void feed_last(fnx::chonk::Forward& fwd, Seq& seq, int last, int& pos, int max_ctx, MtpSrc* mtp = nullptr) {
     if (last < 0 || last == EOS || pos >= max_ctx) return;
     fwd.token(last, pos++);
+    if (mtp != nullptr) {
+        mtp_prime_one(fwd, *mtp, last, pos - 1);
+        mtp->h = mtp->prev_h;
+    }
     seq.ids.push_back(last);
     if (pos % CKPT_EVERY == 0) ckpt_here(fwd, seq, pos, false);
 }
@@ -431,14 +524,14 @@ void spec_line(const SpecStats& st, int produced) {
 
 // GEN: the prompt and every token on the control lines, then DONE.
 void generate_solo(fnx::chonk::Forward& fwd, Seq& seq, const Request& r, Lines& in, std::mt19937& rng, int max_ctx,
-                   int lk, Halt& halt) {
+                   int lk, Halt& halt, MtpSrc* mtp = nullptr) {
     int slot = -1;
     const size_t reused = plan_reuse(fwd, seq, r, slot);
     std::printf("RESUME %zu\n", reused);
     std::fflush(stdout);
     size_t prompt_tokens = 0;
     double prompt_ms = 0;
-    if (!read_prompt(fwd, seq, r, reused, -1, in, prompt_ms, prompt_tokens, halt)) {
+    if (!read_prompt(fwd, seq, r, reused, -1, in, prompt_ms, prompt_tokens, halt, mtp)) {
         done_line(0, prompt_tokens, prompt_ms, 0, "cancel", reused);
         return;
     }
@@ -448,7 +541,7 @@ void generate_solo(fnx::chonk::Forward& fwd, Seq& seq, const Request& r, Lines& 
     std::string finish = "length";
     // a draft stands only where the verify's row produces that same greedy token; speculating a sampled request needs
     // each row's distribution (min(1, p / q)), which this forward does not put on the host (see the top)
-    const bool spec = lk > 0 && r.temp <= 0.0f && !seq.ids.empty();
+    const bool spec = (lk > 0 || mtp != nullptr) && r.temp <= 0.0f && !seq.ids.empty();
     sampled_note(lk, r.temp);
     if (!spec) {
         for (int s = 0; s < r.max_new; ++s) {
@@ -493,7 +586,7 @@ void generate_solo(fnx::chonk::Forward& fwd, Seq& seq, const Request& r, Lines& 
                 finish = "cancel";
                 break;
             }
-            const Round rd = spec_round(fwd, hist, lk, window_room(pos, max_ctx, produced, r.max_new), st);
+            const Round rd = spec_round(fwd, hist, lk, window_room(pos, max_ctx, produced, r.max_new), st, mtp);
             int used = 0;
             for (int j = 0; j < rd.n; ++j) {
                 halt = halt_of(in, -1);
@@ -517,10 +610,16 @@ void generate_solo(fnx::chonk::Forward& fwd, Seq& seq, const Request& r, Lines& 
                     break;
                 }
             }
+            const int pos0 = pos;
             commit_round(fwd, seq, hist, rd, used, pos);
+            if (mtp != nullptr && used > 0) {
+                mtp_prime_rows(fwd, *mtp, rd.rows.data(), used, pos0);
+                mtp->h = mtp->prev_h;
+            }
         }
-        if (produced > (int) (seq.ids.size() - r.ids.size())) feed_last(fwd, seq, last, pos, max_ctx);
+        if (produced > (int) (seq.ids.size() - r.ids.size())) feed_last(fwd, seq, last, pos, max_ctx, mtp);
         if (std::getenv("CHONK_SPEC_STATS")) spec_line(st, produced);
+        mtp_line(*mtp);
     }
     done_line(produced, r.ids.size(), prompt_ms, ms_since(t1), finish.c_str(), reused);
 }
@@ -528,14 +627,14 @@ void generate_solo(fnx::chonk::Forward& fwd, Seq& seq, const Request& r, Lines& 
 // BGEN: the admission (prompt, first token as T, its DONE, BADM), then the rest as BT and BDONE -- tools/sfnx.cpp's
 // shape, which front/server.py's generate_batched reads.
 void generate_slot(fnx::chonk::Forward& fwd, Seq& seq, const Request& r, Lines& in, std::mt19937& rng, int max_ctx,
-                   int lk, Halt& halt) {
+                   int lk, Halt& halt, MtpSrc* mtp = nullptr) {
     int slot = -1;
     const size_t reused = plan_reuse(fwd, seq, r, slot);
     std::printf("RESUME %zu\n", reused);   // the batched control reader ignores it and takes DONE's field
     std::fflush(stdout);
     size_t prompt_tokens = 0;
     double prompt_ms = 0;
-    if (!read_prompt(fwd, seq, r, reused, r.slot, in, prompt_ms, prompt_tokens, halt)) {
+    if (!read_prompt(fwd, seq, r, reused, r.slot, in, prompt_ms, prompt_tokens, halt, mtp)) {
         done_line(0, prompt_tokens, prompt_ms, 0, "cancel", reused);
         std::printf("BADM %d 0\n", r.slot);
         std::fflush(stdout);
@@ -559,7 +658,7 @@ void generate_slot(fnx::chonk::Forward& fwd, Seq& seq, const Request& r, Lines& 
     int pos = (int) seq.ids.size();
     int produced = 1;
     std::string finish = "length";
-    const bool spec = lk > 0 && r.temp <= 0.0f && !seq.ids.empty();
+    const bool spec = (lk > 0 || mtp != nullptr) && r.temp <= 0.0f && !seq.ids.empty();
     sampled_note(lk, r.temp);
     if (!spec) {
         for (int s = 1; s < r.max_new; ++s) {
@@ -595,7 +694,7 @@ void generate_slot(fnx::chonk::Forward& fwd, Seq& seq, const Request& r, Lines& 
                 finish = "cancel";
                 break;
             }
-            const Round rd = spec_round(fwd, hist, lk, window_room(pos, max_ctx, produced, r.max_new), st);
+            const Round rd = spec_round(fwd, hist, lk, window_room(pos, max_ctx, produced, r.max_new), st, mtp);
             int used = 0;
             for (int j = 0; j < rd.n; ++j) {
                 halt = halt_of(in, r.slot);
@@ -619,10 +718,16 @@ void generate_slot(fnx::chonk::Forward& fwd, Seq& seq, const Request& r, Lines& 
                     break;
                 }
             }
+            const int pos0 = pos;
             commit_round(fwd, seq, hist, rd, used, pos);
+            if (mtp != nullptr && used > 0) {
+                mtp_prime_rows(fwd, *mtp, rd.rows.data(), used, pos0);
+                mtp->h = mtp->prev_h;
+            }
         }
-        if (produced > (int) (seq.ids.size() - r.ids.size())) feed_last(fwd, seq, last, pos, max_ctx);
+        if (produced > (int) (seq.ids.size() - r.ids.size())) feed_last(fwd, seq, last, pos, max_ctx, mtp);
         if (std::getenv("CHONK_SPEC_STATS")) spec_line(st, produced);
+        mtp_line(*mtp);
     }
     std::printf("BDONE %d %d %s %.3f 0 0 0\n", r.slot, produced, finish.c_str(), ms_since(t1));
     std::fflush(stdout);
@@ -638,6 +743,9 @@ int main(int argc, char** argv) {
     // the lookup's longest offer: the draft run a window may verify past the pending token (one row more than this,
     // so the window is kSpecWinMax rows at most)
     int lk = fnx::chonk::kSpecWinMax - 1;
+    // the MTP draft source (src/chonk_mtp_draft.cuh): the shard, its chain length, and the card it lives on
+    std::string mtp_path;
+    int mtp_k = 6, mtp_dev = 0;
     for (int i = 1; i < argc; ++i) {
         const std::string a = argv[i];
         if (a == "--gpus" && i + 1 < argc) {
@@ -649,6 +757,12 @@ int main(int argc, char** argv) {
             max_ctx = std::stoi(argv[++i]);
         } else if (a == "--batch" && i + 1 < argc) {
             batch = std::stoi(argv[++i]);
+        } else if (a == "--mtp" && i + 1 < argc) {
+            mtp_path = argv[++i];
+        } else if (a == "--mtp-k" && i + 1 < argc) {
+            mtp_k = std::max(1, std::min(std::stoi(argv[++i]), fnx::chonk::kSpecWinMax - 1));
+        } else if (a == "--mtp-dev" && i + 1 < argc) {
+            mtp_dev = std::stoi(argv[++i]);
         } else if (a == "--lookup-k" && i + 1 < argc) {
             lk = std::max(0, std::stoi(argv[++i]));   // 0: decode one token at a time
         } else if (a[0] != '-' && model.empty()) {
@@ -665,7 +779,8 @@ int main(int argc, char** argv) {
     }
     if (model.empty()) {
         std::fprintf(stderr,
-                     "usage: chonk_serve MODEL.gguf --gpus 1,2 [--max-context 262144] [--batch 2] [--lookup-k 15]\n");
+                     "usage: chonk_serve MODEL.gguf --gpus 1,2 [--max-context 262144] [--batch 2] [--lookup-k 15]\n"
+                     "                   [--mtp MTP.gguf [--mtp-k 6] [--mtp-dev 0]]\n");
         return 2;
     }
     // one KV state: two slots is what the queue can use (a request decoding, one admitted behind it); the front end's
@@ -678,6 +793,22 @@ int main(int argc, char** argv) {
         fnx::chonk::check_tensors(g, geo);
         const fnx::chonk::CardPlan plan = fnx::chonk::plan_cards(g, geo, (int) gpus.size());
         fnx::chonk::Forward fwd(g, geo, plan, gpus, max_ctx);
+        MtpSrc mtp;
+        std::unique_ptr<fnx::chonk::Mtp> mtp_hold;
+        if (!mtp_path.empty()) {
+            fnx::Gguf shard(mtp_path);
+            const auto t0 = std::chrono::steady_clock::now();
+            fnx::chonk::MtpPlan mp =
+                    fnx::chonk::plan_mtp(shard, g, {mtp_dev},
+                                         std::min(max_ctx, fnx::chonk::MTP_MAXCTX));
+            mtp_hold = fnx::chonk::Mtp::load(shard, mp);
+            mtp.m = std::move(mtp_hold);
+            mtp.mc = fnx::chonk::mtp_cards(*mtp.m);
+            mtp.k = mtp_k;
+            std::fprintf(stderr, "%smtp: the shard in %.1f s, chain %d, card %d\n",
+                         mtp.m->report().c_str(), ms_since(t0) / 1000.0, mtp.k, mtp_dev);
+        }
+        MtpSrc* mtp_p = mtp.m ? &mtp : nullptr;
         fwd.ckpt_reserve(CKPT_RING + 1);   // 8 boundaries + the keep= anchor, on the cards, ~18.4 MB each
         Seq seq;
         if (std::getenv("CHONK_DEBUG_REUSE"))
@@ -723,9 +854,9 @@ int main(int argc, char** argv) {
             halt = Halt::none;   // this request's own halt (QUIT stays with the loop's condition below)
             const int want = r.lookup_k >= 0 ? std::min(r.lookup_k, fnx::chonk::kSpecWinMax - 1) : lk;
             if (batched) {
-                generate_slot(fwd, seq, r, in, rng, max_ctx, want, halt);
+                generate_slot(fwd, seq, r, in, rng, max_ctx, want, halt, mtp_p);
             } else {
-                generate_solo(fwd, seq, r, in, rng, max_ctx, want, halt);
+                generate_solo(fwd, seq, r, in, rng, max_ctx, want, halt, mtp_p);
             }
             if (halt == Halt::quit) break;
         }

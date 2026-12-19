@@ -1,5 +1,12 @@
 # sFNX
 
+> **Archived fork branch: standalone NemoChonk (Mistral 5 Nano) port.** This branch (`chonk`, tag
+> `chonk-archive-2026-12-19`) carries the standalone `FNX_MODEL=chonk` engine: 131.8–131.9 tok/s decode
+> (7.58 ms/token), 2497 / 2825 tok/s prefill at chunk 1024 / 4096 on 2×V100-32GB, strict bit-identical
+> gates and the full port log in [docs/nemochonk.md](docs/nemochonk.md). Upstream `main` now integrates
+> NemoChonk into the shared sfnx engine (`FNX_MODEL=nano`, PR #48) with lanes, MTP/lookup drafts, vision
+> and the front end; this branch is kept as an archive of the standalone engine.
+
 <p align="start"><img src="front/web/sphynx.svg" width="96" alt="sFNX"></p>
 
 **Qwen4-35B-A3B at 497 tokens a second on a code edit, for $1,800 of used GPUs.**
